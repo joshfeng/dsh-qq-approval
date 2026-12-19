@@ -417,7 +417,6 @@ export function apply(ctx, config = {}) {
 
         const openid = access.allow[0]
         const nonce = randomBytes(18).toString('hex')
-        report({ approvalHookRegistered: true, clicksHandled: status.clicksHandled })
         const signal = request?.signal
         if (signal?.aborted) return 'cancelled'
         let bot
@@ -426,42 +425,123 @@ export function apply(ctx, config = {}) {
         } catch (error) {
           report({ lastError: errorText(error) })
           warn(`无法初始化 QQ 审批发送器：${errorText(error)}`)
-          return 'unavailable'
+          // A QQ-side failure must not suppress the desktop prompt.
+          return next()
         }
-        if (!bot) return 'unavailable'
+        if (!bot) return next()
 
+        // Keep the normal desktop answerers in the waterfall. They receive a
+        // linked signal we own: aborting it makes the client withdraw its
+        // pending approval card without cancelling the underlying tool call.
+        // The original signal still drives this bridge and the tool call.
+        const desktopAbort = new AbortController()
+        try {
+          request.signal = desktopAbort.signal
+        } catch {
+          // A frozen request cannot carry the linked signal; leave this one to
+          // the normal desktop answerers rather than risk a stuck popup.
+        }
+        if (request.signal !== desktopAbort.signal) return next()
+
+        report({ approvalHookRegistered: true, clicksHandled: status.clicksHandled })
         let settle
         const result = new Promise((resolve) => { settle = resolve })
         let timer
-        const onAbort = () => entry.finish('cancelled')
+        let settled = false
+        let qqAvailable = true
+        let desktopAvailable = true
+        function cleanupQq() {
+          qqAvailable = false
+          clearTimeout(timer)
+          if (pending.get(nonce) === entry) pending.delete(nonce)
+        }
+        function finish(outcome) {
+          if (settled) return
+          settled = true
+          cleanupQq()
+          signal?.removeEventListener?.('abort', onAbort)
+          // Settling (or cancelling) this linked signal makes the gateway send
+          // a Remote Event cancel frame to the desktop UI. When the desktop
+          // itself won, the request is already finished and this is a no-op.
+          if (!desktopAbort.signal.aborted) {
+            desktopAbort.abort(new Error(`approval request settled: ${outcome}`))
+          }
+          settle(outcome)
+        }
+        function stopQq(fallback) {
+          if (!qqAvailable) return
+          cleanupQq()
+          // QQ timing out or failing to send must not dismiss a desktop prompt
+          // that a person can still answer.
+          if (!desktopAvailable) finish(fallback)
+        }
+        function onAbort() {
+          desktopAbort.abort(signal?.reason instanceof Error
+            ? signal.reason
+            : new Error('approval request was cancelled', { cause: signal?.reason }))
+          finish('cancelled')
+        }
+        function onDesktopOutcome(outcome) {
+          if (settled) return
+          if (outcome === 'allowed-once' || outcome === 'rejected' || outcome === 'cancelled') {
+            finish(outcome)
+            return
+          }
+          desktopAvailable = false
+          if (!qqAvailable) finish('unavailable')
+        }
+        function onDesktopError(error) {
+          if (settled) return
+          if (signal?.aborted) {
+            finish('cancelled')
+            return
+          }
+          report({ lastError: `桌面审批失败：${errorText(error)}` })
+          warn(`桌面审批失败：${errorText(error)}`)
+          desktopAvailable = false
+          if (!qqAvailable) finish('unavailable')
+        }
+        function qqSendFailed(error) {
+          if (settled) return
+          report({ lastError: errorText(error) })
+          warn(`发送审批到 QQ 失败：${errorText(error)}`)
+          stopQq('unavailable')
+        }
         const entry = {
           bot,
           openid,
-          finish(outcome) {
-            if (pending.get(nonce) !== entry) return
-            pending.delete(nonce)
-            clearTimeout(timer)
-            signal?.removeEventListener?.('abort', onAbort)
-            settle(outcome)
-          },
+          finish,
+          withdraw: () => stopQq('cancelled'),
         }
         pending.set(nonce, entry)
-        timer = setTimeout(() => entry.finish('unavailable'), timeoutMs)
+        timer = setTimeout(() => stopQq('unavailable'), timeoutMs)
         timer.unref?.()
         signal?.addEventListener?.('abort', onAbort, { once: true })
 
+        // Continue the waterfall so the normal desktop prompt appears too.
+        // Resolve our own promise only after one side decides; an unavailable
+        // desktop channel does not pre-empt a still-pending QQ approval.
+        let downstream
         try {
-          // Registering before this await closes the fast-click race: a user
-          // who clicks immediately can still resolve the request.
-          report({ outgoingAttempts: status.outgoingAttempts + 1 })
-          await bot.sendMarkdown({ scope: 'c2c', targetId: openid }, buildApprovalText(request), {
+          downstream = Promise.resolve(next())
+        } catch (error) {
+          downstream = Promise.reject(error)
+        }
+        void downstream.then(onDesktopOutcome, onDesktopError)
+
+        // Do not await the HTTP send before returning `result`: a fast desktop
+        // decision must settle the request even if QQ's API is slow.
+        report({ outgoingAttempts: status.outgoingAttempts + 1 })
+        try {
+          const sending = bot.sendMarkdown({ scope: 'c2c', targetId: openid }, buildApprovalText(request), {
             keyboard: buildApprovalKeyboard(nonce),
           })
-          report({ outgoingSent: status.outgoingSent + 1 })
+          void Promise.resolve(sending).then(
+            () => report({ outgoingSent: status.outgoingSent + 1 }),
+            qqSendFailed,
+          )
         } catch (error) {
-          report({ lastError: errorText(error) })
-          warn(`发送审批到 QQ 失败：${errorText(error)}`)
-          entry.finish('unavailable')
+          qqSendFailed(error)
         }
         return result
       }, { global: true, prepend: true })
@@ -469,7 +549,9 @@ export function apply(ctx, config = {}) {
       ctx.effect(() => () => {
         disposed = true
         for (const timer of configTimers) clearTimeout(timer)
-        for (const entry of [...pending.values()]) entry.finish('cancelled')
+        // Only withdraw the QQ sidecar. An already-shown desktop prompt keeps
+        // its own answer path across reload/disable and cancels with the tool.
+        for (const entry of [...pending.values()]) entry.withdraw()
         for (const restore of restores.reverse()) {
           try { restore() } catch { /* Owned hook was already removed. */ }
         }

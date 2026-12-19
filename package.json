@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-qq-approval",
-  "version": "1.0.0",
-  "description": "Forward DeepSeek Harness desktop approval requests to an allowlisted QQ user with approve/reject buttons.",
+  "version": "1.1.0",
+  "description": "Mirror DeepSeek Harness approval requests to both the desktop prompt and an allowlisted QQ user; either side can decide.",
   "type": "module",
   "license": "MIT",
   "author": {

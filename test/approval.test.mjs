@@ -156,7 +156,7 @@ test('config unwrapping and allowlist safety', () => {
   assert.equal(clipText('abcdef', 4), 'abcd…')
 })
 
-test('bridge handles routing, ownership checks, abort, timeout, failure and disposal', async (t) => {
+test('bridge mirrors approvals to desktop and QQ, with either side able to decide', async (t) => {
   await mkdir(path.dirname(sdkEntry), { recursive: true })
   await mkdir(path.dirname(managerEntry), { recursive: true })
   await writeFile(sdkEntry, fakeSdkSource)
@@ -247,12 +247,92 @@ test('bridge handles routing, ownership checks, abort, timeout, failure and disp
   await click(bot, secondData[1], { id: 'deny-click' })
   assert.equal(await secondDecision, 'rejected')
 
+  // QQ permits while the desktop prompt is still pending. The desktop gets a
+  // linked signal that is withdrawn, while the tool's original signal lives on.
+  const qqWin = request('desktop-race-qq')
+  let finishDesktopFromQqWin
+  let qqWinDesktopSignal
+  let qqWinDesktopSettles = 0
+  const qqWinDecision = handler(qqWin.req, () => {
+    qqWinDesktopSignal = qqWin.req.signal
+    return new Promise((resolve) => {
+      finishDesktopFromQqWin = (outcome) => { qqWinDesktopSettles += 1; resolve(outcome) }
+    })
+  })
+  await settleBubbles()
+  assert.equal(qqWinDesktopSettles, 0)
+  assert.notEqual(qqWinDesktopSignal, qqWin.controller.signal)
+  assert.equal(qqWinDesktopSignal.aborted, false)
+  assert.equal(qqWin.controller.signal.aborted, false)
+  const qqWinData = bot.sent.at(-1).options.keyboard.content.rows[0].buttons.map((button) => button.action.data)
+  await click(bot, qqWinData[0], { id: 'qq-win-click' })
+  assert.equal(await qqWinDecision, 'allowed-once')
+  assert.equal(qqWinDesktopSignal.aborted, true)
+  assert.equal(qqWin.controller.signal.aborted, false)
+  finishDesktopFromQqWin('cancelled')
+  await settleBubbles()
+
+  // A desktop decision wins even if nobody ever clicks the QQ card. A late
+  // bridge button is acknowledged for QQ UX but cannot mutate the decision or
+  // leak into the official QQ bot's own approval handling.
+  const desktopWin = request('desktop-race-native')
+  let finishDesktopWin
+  let desktopWinSignal
+  const desktopWinDecision = handler(desktopWin.req, () => {
+    desktopWinSignal = desktopWin.req.signal
+    return new Promise((resolve) => { finishDesktopWin = resolve })
+  })
+  await settleBubbles()
+  assert.equal(desktopWinSignal.aborted, false)
+  assert.equal(desktopWin.controller.signal.aborted, false)
+  const desktopWinData = bot.sent.at(-1).options.keyboard.content.rows[0].buttons.map((button) => button.action.data)
+  const acksBeforeLateClick = bot.acks.length
+  finishDesktopWin('rejected')
+  assert.equal(await desktopWinDecision, 'rejected')
+  await settleBubbles()
+  assert.equal(desktopWin.controller.signal.aborted, false)
+  await click(bot, desktopWinData[0], { id: 'late-desktop-click' })
+  await settleBubbles()
+  assert.equal(await desktopWinDecision, 'rejected')
+  assert.equal(bot.acks.length, acksBeforeLateClick + 1)
+  assert.equal(bot.acks.at(-1)[0], 'late-desktop-click')
+  assert.equal(bot.originalEmits.length, 1)
+
+  // QQ timing out must not dismiss a desktop prompt that is still answerable.
+  const slowQq = request('desktop-slow-qq')
+  let finishSlowDesktop
+  const slowQqDecision = handler(slowQq.req, () => new Promise((resolve) => { finishSlowDesktop = resolve }))
+  await settleBubbles()
+  let slowSettled = false
+  void slowQqDecision.then(() => { slowSettled = true })
+  await new Promise((resolve) => setTimeout(resolve, 800))
+  await settleBubbles()
+  assert.equal(slowQq.req.signal.aborted, false)
+  assert.equal(slowSettled, false)
+  finishSlowDesktop('allowed-once')
+  assert.equal(await slowQqDecision, 'allowed-once')
+
+  // A QQ transport failure is fail-closed there, but desktop can still decide.
+  FakeQQBot.failNextSend = true
+  const sendFailed = request('desktop-send-failed')
+  let finishFailedDesktop
+  const sendFailedDecision = handler(sendFailed.req, () => new Promise((resolve) => { finishFailedDesktop = resolve }))
+  await settleBubbles()
+  let sendFailedSettled = false
+  void sendFailedDecision.then(() => { sendFailedSettled = true })
+  await settleBubbles()
+  assert.equal(sendFailed.req.signal.aborted, false)
+  assert.equal(sendFailedSettled, false)
+  finishFailedDesktop('rejected')
+  assert.equal(await sendFailedDecision, 'rejected')
+
   // Cancellation from the harness settles as cancelled.
   const third = request('desktop-2')
   const thirdDecision = handler(third.req, next)
   await settleBubbles()
   third.controller.abort()
   assert.equal(await thirdDecision, 'cancelled')
+  assert.equal(third.req.signal.aborted, true)
 
   // The timeout is fail-closed, never an approval.
   const fourth = request('desktop-3')
@@ -270,15 +350,23 @@ test('bridge handles routing, ownership checks, abort, timeout, failure and disp
   assert.equal(nextCalls, before + 1)
   config.access.c2cMode = 'allowlist'
 
-  // Removing the plugin cancels in-flight requests and restores both classes.
+  // Removing the plugin withdraws QQ without cancelling an open desktop
+  // prompt, ignores its late buttons and restores both patched SDK classes.
   const sixth = request('desktop-6')
-  const sixthDecision = handler(sixth.req, next)
+  let finishSixthDesktop
+  const sixthDecision = handler(sixth.req, () => new Promise((resolve) => { finishSixthDesktop = resolve }))
   await settleBubbles()
+  const sixthData = bot.sent.at(-1).options.keyboard.content.rows[0].buttons.map((button) => button.action.data)
   dispose()
-  assert.equal(await sixthDecision, 'cancelled')
+  assert.equal(sixth.req.signal.aborted, false)
+  const acksAfterDispose = bot.acks.length
+  await click(bot, sixthData[0], { id: 'click-after-dispose' })
+  assert.equal(bot.acks.length, acksAfterDispose)
   assert.equal(FakeQQBot.prototype.emit, baseEmit)
   assert.equal(FakeSessionManager.prototype.getOrCreate, baseGetOrCreate)
   assert.equal(FakeSessionManager.prototype.rebuildSession, baseRebuild)
+  finishSixthDesktop('allowed-once')
+  assert.equal(await sixthDecision, 'allowed-once')
   assert.ok(logs.some((line) => line.includes('installed')))
   assert.ok(logs.some((line) => line.includes('simulated send failure')))
 
