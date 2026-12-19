@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "QQ Approval Bridge",
+    "description": "Sends DeepSeek Harness approval requests from non-QQ sessions to an allowlisted QQ private chat with one-time allow and deny buttons."
+  }
+}

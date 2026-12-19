@@ -1,0 +1,51 @@
+{
+  "name": "@local/dsh-qq-approval",
+  "version": "1.0.0",
+  "description": "Forward DeepSeek Harness desktop approval requests to an allowlisted QQ user with approve/reject buttons.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Josh Feng",
+    "url": "https://github.com/joshfeng"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshfeng/dsh-qq-approval.git"
+  },
+  "homepage": "https://github.com/joshfeng/dsh-qq-approval#readme",
+  "bugs": {
+    "url": "https://github.com/joshfeng/dsh-qq-approval/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "qqbot",
+    "approval",
+    "human-in-the-loop"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "scripts": {
+    "test": "node --test test/approval.test.mjs",
+    "test:real-sdk": "node --test test/real-sdk.test.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

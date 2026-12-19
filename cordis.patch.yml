@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-qq-approval
+      name: '@local/dsh-qq-approval'
+      config: {}

@@ -1,0 +1,6 @@
+node_modules/
+*.tgz
+runtime-status.json
+test/.tmp-*/
+.DS_Store
+Thumbs.db

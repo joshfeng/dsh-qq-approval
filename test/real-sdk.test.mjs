@@ -1,0 +1,47 @@
+import assert from 'node:assert/strict'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { apply } from '../index.js'
+
+test('hooks the installed QQ SDK without starting its gateway', async () => {
+  const profile = process.env.DSH_PROFILE_DIR || path.join(os.homedir(), '.dsh', 'profiles', 'desktop')
+  const sdk = await import(pathToFileURL(path.join(profile, 'node_modules', '@tencent-connect', 'qqbot-nodejs', 'dist', 'index.js')).href)
+  const managerModule = await import(pathToFileURL(path.join(profile, 'node_modules', '@tencent-connect', 'dsh-qqbot', 'lib', 'session', 'session-manager.js')).href)
+  const QQBot = sdk.QQBot
+  const SessionManager = managerModule.SessionManager
+  assert.equal(typeof QQBot.prototype.emit, 'function')
+  assert.equal(typeof SessionManager.prototype.getOrCreate, 'function')
+  assert.equal(typeof SessionManager.prototype.rebuildSession, 'function')
+  const originalEmit = QQBot.prototype.emit
+  const originalGet = SessionManager.prototype.getOrCreate
+  const originalRebuild = SessionManager.prototype.rebuildSession
+  const listeners = []
+  const logs = []
+  let disposer
+  const ctx = {
+    logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+    get(service) {
+      if (service !== 'config') return undefined
+      return { resolveConfigByPackage: () => ({ appId: 'offline-smoke', appSecret: 'offline-smoke', access: { c2cMode: 'allowlist', c2cAllow: [] } }) }
+    },
+    on: (event, handler, options) => listeners.push({ event, handler, options }),
+    effect: (fn) => { disposer = fn() },
+  }
+  try {
+    await apply(ctx)
+    assert.ok(logs.some((line) => line.includes('installed')), logs.join('\n'))
+    assert.ok(!logs.some((line) => line.includes('未启用')), logs.join('\n'))
+    assert.equal(listeners.length, 1)
+    assert.notEqual(QQBot.prototype.emit, originalEmit)
+    disposer()
+  } finally {
+    if (QQBot.prototype.emit !== originalEmit) QQBot.prototype.emit = originalEmit
+    if (SessionManager.prototype.getOrCreate !== originalGet) SessionManager.prototype.getOrCreate = originalGet
+    if (SessionManager.prototype.rebuildSession !== originalRebuild) SessionManager.prototype.rebuildSession = originalRebuild
+  }
+  assert.equal(QQBot.prototype.emit, originalEmit)
+  assert.equal(SessionManager.prototype.getOrCreate, originalGet)
+  assert.equal(SessionManager.prototype.rebuildSession, originalRebuild)
+})
