@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "QQ 审批桥",
-    "description": "将非 QQ 会话的 DeepSeek Harness 执行审批发送到白名单 QQ 私聊，点击「允许一次」或「拒绝」后返回结果。"
+    "description": "将非 QQ 会话的 DeepSeek Harness 审批同步到桌面和白名单 QQ 私聊，并在任务完成后发送含最终答复的 QQ 报告。"
   }
 }

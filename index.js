@@ -8,16 +8,169 @@ export const name = 'dsh-qq-approval'
 export const inject = ['agents']
 
 const QQ_PACKAGE = '@tencent-connect/dsh-qqbot'
-const STATUS = fileURLToPath(new URL('./runtime-status.json', import.meta.url))
 const MARKER = 'dsh-desktop-approval-v1'
 const DEFAULT_TIMEOUT_MS = 300000
 const MAX_COMMAND_CHARS = 1400
 const MAX_REASON_CHARS = 360
 const MAX_TOOL_CHARS = 80
+const MAX_TASK_CHARS = 220
+const MAX_FINAL_CHARS = 12000
+const MAX_REPORT_CHARS = 4000
+const REPORT_DEBOUNCE_MS = 1500
+const PAGE_FOOTER_RESERVE = 32
 
 export function clipText(value, max) {
   const text = String(value ?? '')
   return text.length <= max ? text : `${text.slice(0, max)}…`
+}
+
+export function messageText(message) {
+  if (!Array.isArray(message?.content)) return ''
+  return message.content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text.trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+}
+
+export function formatDuration(durationMs) {
+  const total = Math.max(0, Math.round(Number(durationMs) / 1000) || 0)
+  if (total < 60) return `${total} 秒`
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  const seconds = total % 60
+  if (hours > 0) return `${hours} 小时 ${minutes} 分`
+  return seconds === 0 ? `${minutes} 分钟` : `${minutes} 分 ${seconds} 秒`
+}
+
+function oneLine(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+export function buildCompletionReport({ task, finalText, durationMs, steps = 0, tools = 0 } = {}) {
+  const lines = ['✅ **DSH 任务完成**', '']
+  const label = oneLine(task)
+  if (label) lines.push(`📝 **任务**：${clipText(label, MAX_TASK_CHARS)}`)
+  const facts = []
+  if (Number.isFinite(durationMs) && durationMs >= 0) facts.push(`⏱️ 用时 ${formatDuration(durationMs)}`)
+  if (Number.isFinite(steps) && steps > 0) facts.push(`${Math.trunc(steps)} 步`)
+  if (Number.isFinite(tools) && tools > 0) facts.push(`${Math.trunc(tools)} 次工具调用`)
+  if (facts.length > 0) lines.push(facts.join(' · '))
+  lines.push('', '💬 **最终答复**', '')
+  const answer = String(finalText ?? '').replace(/\r\n?/g, '\n').trim()
+  if (!answer) {
+    lines.push('任务已完成，没有文字答复。')
+  } else if (answer.length <= MAX_FINAL_CHARS) {
+    lines.push(answer)
+  } else {
+    lines.push(`${answer.slice(0, MAX_FINAL_CHARS).trimEnd()}\n\n…（答复过长，已截断；完整内容请在 DSH 中查看）`)
+  }
+  return lines.join('\n')
+}
+
+function sliceAtCodePoint(text, max) {
+  let end = Math.max(1, Math.min(text.length, max))
+  if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end])) end -= 1
+  return text.slice(0, Math.max(1, end))
+}
+
+/**
+ * Split a report into QQ-sized Markdown messages. Fences are closed and
+ * reopened when a long code block crosses a message boundary; long single
+ * lines are hard-wrapped without splitting a surrogate pair.
+ */
+export function splitReport(text, limit = MAX_REPORT_CHARS) {
+  const max = Math.min(4500, Math.max(240, Math.trunc(Number(limit)) || MAX_REPORT_CHARS))
+  const budget = max - PAGE_FOOTER_RESERVE
+  const normalized = String(text ?? '').replace(/\r\n?/g, '\n').trim()
+  if (normalized.length <= budget) return [normalized]
+
+  const chunks = []
+  let current = ''
+  let inside = false
+  let opening = ''
+  let closing = ''
+
+  const append = (line) => {
+    current = current ? `${current}\n${line}` : line
+  }
+  const pushPlain = () => {
+    if (current) chunks.push(current)
+    current = ''
+  }
+  const pushFenced = () => {
+    chunks.push(`${current}\n${closing}`)
+    current = opening
+  }
+
+  for (const rawLine of normalized.split('\n')) {
+    const line = rawLine.replace(/\s+$/, '')
+    if (!inside) {
+      const fence = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
+      if (fence) {
+        // Keep the info string (for example ```js) on every continuation.
+        opening = line.trimStart()
+        closing = fence[1]
+        if (line.length > budget) {
+          // A fence delimiter longer than a whole message is still valid text;
+          // consume it as an ordinary long line instead of looping forever.
+          opening = ''
+          closing = ''
+        } else {
+          if (current && current.length + 1 + line.length > budget) pushPlain()
+          append(line)
+          inside = true
+          continue
+        }
+      }
+      let rest = line
+      if (current.length + 1 + rest.length > budget) pushPlain()
+      while (rest.length > budget) {
+        const piece = sliceAtCodePoint(rest, budget)
+        chunks.push(piece)
+        rest = rest.slice(piece.length)
+      }
+      if (rest) append(rest)
+      continue
+    }
+
+    const marker = closing[0].repeat(closing.length)
+    if (line.trim().length >= marker.length && line.trim().split('').every((char) => char === closing[0])) {
+      // The real closing fence always fits because pushFenced() reserved it.
+      append(closing)
+      inside = false
+      opening = ''
+      closing = ''
+      continue
+    }
+    let rest = rawLine
+    while (rest.length > 0) {
+      const reserved = 1 + closing.length
+      const newline = current ? 1 : 0
+      const available = budget - current.length - newline - reserved
+      if (available < 1) {
+        pushFenced()
+        continue
+      }
+      if (rest.length <= available) {
+        append(rest)
+        break
+      }
+      const piece = sliceAtCodePoint(rest, available)
+      append(piece)
+      rest = rest.slice(piece.length)
+      pushFenced()
+    }
+  }
+
+  if (current) {
+    if (inside) chunks.push(`${current}\n${closing}`)
+    else chunks.push(current)
+  }
+  const nonempty = chunks.filter((chunk) => chunk.length > 0)
+  if (nonempty.length <= 1) return nonempty.length > 0 ? nonempty : ['']
+  return nonempty.map((chunk, index) => `${chunk}\n\n—— DSH 报告 ${index + 1}/${nonempty.length} ——`)
 }
 
 export function commandOf(request) {
@@ -145,8 +298,18 @@ function timeoutOf(value) {
   return Math.min(1800000, Math.max(20, Math.trunc(parsed)))
 }
 
+function reportDelayOf(value) {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return REPORT_DEBOUNCE_MS
+  return Math.min(10000, Math.max(0, Math.trunc(parsed)))
+}
+
 function profileDirectory() {
   return process.env.DSH_PROFILE_DIR || path.join(os.homedir(), '.dsh', 'profiles', 'desktop')
+}
+
+function statusFile() {
+  return process.env.DSH_QQ_APPROVAL_STATUS_FILE || fileURLToPath(new URL('./runtime-status.json', import.meta.url))
 }
 
 export function apply(ctx, config = {}) {
@@ -154,6 +317,7 @@ export function apply(ctx, config = {}) {
   const warn = (message) => logger.warn?.(`[dsh-qq-approval] ${message}`)
   const info = (message) => logger.info?.(`[dsh-qq-approval] ${message}`)
   const timeoutMs = timeoutOf(config?.timeoutMs)
+  const reportDelayMs = reportDelayOf(config?.reportDelayMs)
   const status = {
     hostPid: process.pid,
     pluginStartedAt: new Date().toISOString(),
@@ -169,13 +333,19 @@ export function apply(ctx, config = {}) {
     clicksHandled: 0,
     acknowledgements: 0,
     acknowledgementFailures: 0,
+    completionReportHookRegistered: false,
+    completionReportAttempts: 0,
+    completionReportsSent: 0,
+    completionReportsFailed: 0,
     lastError: null,
     lastAcknowledgementError: null,
+    lastCompletionError: null,
+    lastCompletionReportAt: null,
   }
   const report = (patch) => {
     Object.assign(status, patch, { updatedAt: new Date().toISOString() })
     try {
-      writeFileSync(STATUS, `${JSON.stringify(status, null, 2)}\n`)
+      writeFileSync(statusFile(), `${JSON.stringify(status, null, 2)}\n`)
     } catch {
       // Diagnostics are optional and must never interfere with approvals.
     }
@@ -186,6 +356,8 @@ export function apply(ctx, config = {}) {
   // log them. They let the official QQ channel keep handling its own sessions.
   const trackedQqSessions = new Set()
   const pending = new Map()
+  const activities = new Map()
+  const eventStops = []
   let disposed = false
   let QQBotClass
   let sender
@@ -405,6 +577,172 @@ export function apply(ctx, config = {}) {
         throw error
       }
 
+      const isSubagentSession = (session) => session?.header?.origin === 'subagent'
+      const sessionKey = (session, agent) => {
+        const value = session?.id ?? session?.header?.id ?? agent?.session?.id ?? agent?.id
+        return value === undefined || value === null ? '' : String(value)
+      }
+      const emptyActivity = (session, at, agent) => ({
+        active: true,
+        startedAt: Number.isFinite(at) ? at : Date.now(),
+        endedAt: null,
+        session,
+        agent,
+        currentTurn: null,
+        task: '',
+        turnText: '',
+        finalText: '',
+        reason: null,
+        steps: 0,
+        tools: 0,
+        timer: null,
+      })
+      const clearActivityTimer = (activity) => {
+        if (activity?.timer) clearTimeout(activity.timer)
+        if (activity) activity.timer = null
+      }
+      const ensureActivity = (session, at, agent) => {
+        const id = sessionKey(session, agent)
+        let activity = activities.get(id)
+        if (!activity || !activity.active || activity.timer) {
+          clearActivityTimer(activity)
+          const previousTask = activity?.task ?? ''
+          activity = emptyActivity(session, at, agent)
+          // A goal round or other automatic continuation keeps the task label
+          // captured from the last direct human prompt; a new human prompt
+          // replaces it when its user/message arrives.
+          activity.task = previousTask
+          activities.set(id, activity)
+        }
+        if (session) activity.session = session
+        if (agent) activity.agent = agent
+        return activity
+      }
+
+      const onSessionEvent = (session, event) => {
+        if (disposed || !session || !event) return
+        const id = sessionKey(session)
+        if (!id || trackedQqSessions.has(id) || isSubagentSession(session)) return
+        const type = event?.type
+        if (!['turn/start', 'step/start', 'user/message', 'assistant/message', 'tool/call', 'turn/end'].includes(type)) return
+        if (type === 'user/message' && event.data?.source?.kind !== 'user') return
+        if (type === 'turn/end' && !activities.has(id)) return
+        const activity = ensureActivity(session, Number(event.time), undefined)
+        const data = event.data ?? {}
+        if (type === 'turn/start') {
+          activity.currentTurn = data.turn
+          activity.turnText = ''
+          activity.finalText = ''
+          activity.reason = null
+          activity.endedAt = null
+        } else if (type === 'step/start') {
+          if (Number.isFinite(data.step)) activity.steps = Math.max(activity.steps, Math.trunc(data.step))
+        } else if (type === 'user/message') {
+          const text = oneLine(messageText(data))
+          if (text) activity.task = text
+        } else if (type === 'assistant/message') {
+          if (Number.isFinite(data.step)) activity.steps = Math.max(activity.steps, Math.trunc(data.step))
+          const text = messageText(data.message ?? data)
+          // Keep the last committed assistant message of the turn, even when it
+          // has no prose (a tool-only step must not leak an earlier interim note).
+          if (activity.currentTurn === null || data.turn === undefined || data.turn === activity.currentTurn) {
+            activity.turnText = text
+          }
+        } else if (type === 'tool/call') {
+          activity.tools += 1
+        } else if (type === 'turn/end') {
+          activity.endedAt = Number.isFinite(Number(event.time)) ? Number(event.time) : Date.now()
+          activity.reason = data.reason?.kind ?? null
+          if (activity.reason === 'completed') activity.finalText = activity.turnText
+        }
+      }
+
+      const sendCompletionReport = async (activity) => {
+        try {
+          if (disposed) return
+          const current = readConfig()
+          const access = accessOf(current)
+          if (!current || !credentialsOf(current) || !access.allowlist || access.allow.length === 0) return
+          const bot = senderFor(current)
+          if (!bot) return
+          let task = activity.task
+          if (!task) {
+            try {
+              const snapshot = ctx.get('sessionTitle')?.get?.(activity.session)
+              if (typeof snapshot?.title === 'string') task = snapshot.title
+            } catch {
+              // The title service is optional and may be unavailable during shutdown.
+            }
+          }
+          const reportText = buildCompletionReport({
+            task,
+            finalText: activity.finalText,
+            durationMs: Math.max(0, (activity.endedAt ?? Date.now()) - activity.startedAt),
+            steps: activity.steps,
+            tools: activity.tools,
+          })
+          const chunks = splitReport(reportText)
+          const targetId = access.allow[0]
+          report({ completionReportAttempts: status.completionReportAttempts + 1 })
+          for (const chunk of chunks) {
+            await bot.sendMarkdown({ scope: 'c2c', targetId }, chunk)
+          }
+          report({
+            completionReportsSent: status.completionReportsSent + 1,
+            lastCompletionError: null,
+            lastCompletionReportAt: new Date().toISOString(),
+          })
+        } catch (error) {
+          report({
+            completionReportsFailed: status.completionReportsFailed + 1,
+            lastCompletionError: errorText(error),
+          })
+          warn(`发送任务完成报告失败：${errorText(error)}`)
+        }
+      }
+
+      const onAgentStatus = ({ agent, status } = {}) => {
+        if (disposed || !agent) return
+        const session = agent.session
+        const id = sessionKey(session, agent)
+        if (!id || trackedQqSessions.has(id) || isSubagentSession(session)) return
+        if (status === 'running') {
+          const existing = activities.get(id)
+          if (existing?.active && !existing.timer) {
+            existing.agent = agent
+            return
+          }
+          clearActivityTimer(existing)
+          const next = emptyActivity(session, Date.now(), agent)
+          next.task = existing?.task ?? ''
+          activities.set(id, next)
+          return
+        }
+        if (status !== 'idle') return
+        const activity = activities.get(id)
+        if (!activity?.active || activity.timer) return
+        if (activity.reason !== 'completed') {
+          activity.active = false
+          return
+        }
+        activity.agent = agent
+        const timer = setTimeout(() => {
+          activity.timer = null
+          if (disposed || activities.get(id) !== activity || activity.agent?.status !== 'idle') return
+          if (trackedQqSessions.has(id) || isSubagentSession(activity.agent?.session ?? activity.session)) return
+          activity.active = false
+          void sendCompletionReport(activity)
+        }, reportDelayMs)
+        timer.unref?.()
+        activity.timer = timer
+      }
+
+      const stopSessionEvents = ctx.on('session/event', onSessionEvent, { global: true })
+      const stopAgentStatus = ctx.on('agent/status', onAgentStatus, { global: true })
+      if (typeof stopSessionEvents === 'function') eventStops.push(stopSessionEvents)
+      if (typeof stopAgentStatus === 'function') eventStops.push(stopAgentStatus)
+      report({ completionReportHookRegistered: true })
+
       ctx.on('approval/request', async (request, next) => {
         if (disposed) return next()
         const current = readConfig()
@@ -549,6 +887,11 @@ export function apply(ctx, config = {}) {
       ctx.effect(() => () => {
         disposed = true
         for (const timer of configTimers) clearTimeout(timer)
+        for (const activity of activities.values()) clearActivityTimer(activity)
+        activities.clear()
+        for (const stop of eventStops.splice(0).reverse()) {
+          try { stop() } catch { /* Owned event listener was already removed. */ }
+        }
         // Only withdraw the QQ sidecar. An already-shown desktop prompt keeps
         // its own answer path across reload/disable and cancels with the tool.
         for (const entry of [...pending.values()]) entry.withdraw()
@@ -567,7 +910,7 @@ export function apply(ctx, config = {}) {
         configTimers.push(timer)
       }
       info('QQ approval bridge installed')
-      report({ phase: 'ready', approvalHookRegistered: true })
+      report({ phase: 'ready', approvalHookRegistered: true, completionReportHookRegistered: true })
     }).catch((error) => {
       report({ phase: 'error', lastError: errorText(error) })
       warn(`未启用：无法接入官方 QQ 插件（${errorText(error)}）`)

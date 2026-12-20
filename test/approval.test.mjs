@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -7,14 +7,19 @@ import {
   accessOf,
   buildApprovalKeyboard,
   buildApprovalText,
+  buildCompletionReport,
   clipText,
   commandOf,
+  formatDuration,
+  messageText,
   parseOurButtonData,
+  splitReport,
   unwrapConfig,
 } from '../index.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const fixture = path.join(here, `.tmp-${process.pid}`)
+process.env.DSH_QQ_APPROVAL_STATUS_FILE = path.join(fixture, 'runtime-status.json')
 const sdkEntry = path.join(fixture, 'node_modules', '@tencent-connect', 'qqbot-nodejs', 'dist', 'index.js')
 const managerEntry = path.join(fixture, 'node_modules', '@tencent-connect', 'dsh-qqbot', 'lib', 'session', 'session-manager.js')
 
@@ -176,8 +181,11 @@ test('bridge mirrors approvals to desktop and QQ, with either side able to decid
   const handler = listeners.find((item) => item.event === 'approval/request')?.handler
   if (!handler) assert.fail(`bridge did not install: ${logs.join(' | ')}`)
   assert.equal(typeof handler, 'function')
-  assert.equal(listeners[0].options.prepend, true)
-  assert.equal(listeners[0].options.global, true)
+  const approvalRegistration = listeners.find((item) => item.event === 'approval/request')
+  assert.equal(approvalRegistration.options.prepend, true)
+  assert.equal(approvalRegistration.options.global, true)
+  assert.ok(listeners.some((item) => item.event === 'agent/status' && item.options.global))
+  assert.ok(listeners.some((item) => item.event === 'session/event' && item.options.global))
 
   t.after(async () => {
     dispose()
@@ -377,7 +385,7 @@ test('bridge mirrors approvals to desktop and QQ, with either side able to decid
   await apply(editorSetup.ctx, { timeoutMs: 700 })
   const editorHandler = editorSetup.listeners.find((item) => item.event === 'approval/request')?.handler
   if (!editorHandler) assert.fail(`fallback bridge did not install: ${editorSetup.logs.join(' | ')}`)
-  assert.equal(listeners[0].options.global, true)
+  assert.equal(editorSetup.listeners.find((item) => item.event === 'approval/request').options.global, true)
   const beforeEditor = FakeQQBot.instances.length
   const seventh = request('desktop-editor')
   const seventhDecision = editorHandler(seventh.req, next)
@@ -393,4 +401,317 @@ test('bridge mirrors approvals to desktop and QQ, with either side able to decid
   assert.equal(FakeQQBot.prototype.emit, baseEmit)
   assert.equal(FakeSessionManager.prototype.getOrCreate, baseGetOrCreate)
   assert.equal(FakeSessionManager.prototype.rebuildSession, baseRebuild)
+})
+
+test('completion report extracts visible prose and builds a concise summary', () => {
+  const message = {
+    role: 'assistant',
+    content: [
+      { type: 'reasoning', text: '不发送的推理' },
+      { type: 'text', text: '第一段' },
+      { type: 'tool-call', name: 'shell' },
+      { type: 'text', text: ' 第二段 ' },
+    ],
+  }
+  assert.equal(messageText(message), '第一段\n第二段')
+  assert.equal(messageText({ content: [{ type: 'reasoning', text: 'only thinking' }] }), '')
+  assert.equal(messageText(undefined), '')
+  assert.equal(formatDuration(0), '0 秒')
+  assert.equal(formatDuration(42_400), '42 秒')
+  assert.equal(formatDuration(60_000), '1 分钟')
+  assert.equal(formatDuration(72_000), '1 分 12 秒')
+  assert.equal(formatDuration(3_725_000), '1 小时 2 分')
+
+  const report = buildCompletionReport({
+    task: '  修复配置\n并重新测试  ',
+    finalText: '  **已完成**\r\n\r\n- 配置正常\r\n- 测试通过  ',
+    durationMs: 72_000,
+    steps: 2,
+    tools: 1,
+  })
+  assert.match(report, /^✅ \*\*DSH 任务完成\*\*/)
+  assert.match(report, /📝 \*\*任务\*\*：修复配置 并重新测试/)
+  assert.match(report, /⏱️ 用时 1 分 12 秒 · 2 步 · 1 次工具调用/)
+  assert.match(report, /💬 \*\*最终答复\*\*\n\n\*\*已完成\*\*\n\n- 配置正常\n- 测试通过$/)
+  assert.doesNotMatch(report, /\r/)
+
+  const silent = buildCompletionReport({ task: '无文字答复', finalText: '   ', durationMs: 0 })
+  assert.match(silent, /任务已完成，没有文字答复。/)
+  assert.doesNotMatch(silent, / 步|工具调用/)
+  const long = buildCompletionReport({ task: 't', finalText: '答'.repeat(12_100), durationMs: 1 })
+  assert.match(long, /答复过长，已截断；完整内容请在 DSH 中查看/)
+  assert.ok(long.length < 12_100)
+})
+
+test('completion reports split safely by lines, code fences, and supplementary characters', () => {
+  const limit = 240
+  assert.deepEqual(splitReport('短报告', limit), ['短报告'])
+  const prose = Array.from({ length: 45 }, (_, i) => `第 ${i + 1} 行：${'内容'.repeat(8)}`).join('\n')
+  const pieces = splitReport(prose, limit)
+  assert.ok(pieces.length > 1)
+  for (const [index, piece] of pieces.entries()) {
+    assert.ok(piece.length <= limit)
+    assert.match(piece, new RegExp(`—— DSH 报告 ${index + 1}/${pieces.length} ——$`))
+  }
+  assert.equal(pieces.map((p) => p.replace(/\n\n—— DSH 报告 \d+\/\d+ ——$/, '')).join('\n'), prose)
+
+  // Hard-wrap one enormous line without splitting an emoji surrogate pair.
+  const emoji = '😀'.repeat(400)
+  const wrapped = splitReport(emoji, limit)
+  assert.ok(wrapped.length > 1)
+  const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+  for (const piece of wrapped) {
+    assert.ok(piece.length <= limit)
+    assert.doesNotMatch(piece, loneSurrogate)
+  }
+  assert.equal(wrapped.map((p) => p.replace(/\n\n—— DSH 报告 \d+\/\d+ ——$/, '')).join(''), emoji)
+
+  // Every chunk remains valid Markdown when a long code block crosses the limit.
+  const codeLines = Array.from({ length: 30 }, (_, i) => `const value${i} = "${'x'.repeat(i === 7 ? 520 : 12)}"`)
+  const fenced = ['运行说明：', '```js', ...codeLines, '```', '结束。'].join('\n')
+  const codeChunks = splitReport(fenced, limit)
+  assert.ok(codeChunks.length > 2)
+  let fences = 0
+  for (const piece of codeChunks) {
+    assert.ok(piece.length <= limit)
+    const body = piece.replace(/\n\n—— DSH 报告 \d+\/\d+ ——$/, '')
+    const count = (body.match(/^```/gm) ?? []).length
+    assert.equal(count % 2, 0, `unbalanced fence in: ${body.slice(0, 50)}`)
+    fences += count
+  }
+  assert.ok(fences >= codeChunks.length)
+  const reopened = codeChunks.filter((p) => /^```js\n/.test(p))
+  assert.ok(reopened.length > 0, 'code continuation should retain its language')
+  const visibleCode = codeChunks
+    .map((p) => p.replace(/\n\n—— DSH 报告 \d+\/\d+ ——$/, '').replace(/^```[^\n]*$/gm, ''))
+    .join('\n')
+    .replace(/\s+/g, '')
+  assert.equal(visibleCode, ['运行说明：', ...codeLines, '结束。'].join('').replace(/\s+/g, ''))
+
+  // A pathological delimiter longer than one message still terminates.
+  const hugeFence = '`'.repeat(700)
+  const odd = splitReport(hugeFence, limit)
+  assert.ok(odd.length > 1)
+  assert.ok(odd.every((piece) => piece.length <= limit))
+  assert.equal(odd.map((p) => p.replace(/\n\n—— DSH 报告 \d+\/\d+ ——$/, '')).join(''), hugeFence)
+})
+
+test('completion reports are debounced, isolated from QQ/subagents, and update live diagnostics', async (t) => {
+  await mkdir(path.dirname(sdkEntry), { recursive: true })
+  await mkdir(path.dirname(managerEntry), { recursive: true })
+  await writeFile(sdkEntry, fakeSdkSource)
+  await writeFile(managerEntry, fakeManagerSource)
+  const savedProfile = process.env.DSH_PROFILE_DIR
+  process.env.DSH_PROFILE_DIR = fixture
+  FakeQQBot ??= (await import(pathToFileURL(sdkEntry).href)).FakeQQBot
+  FakeSessionManager ??= (await import(pathToFileURL(managerEntry).href)).FakeSessionManager
+  FakeQQBot.instances.length = 0
+  FakeQQBot.failNextSend = false
+  const config = {
+    appId: 'report-app',
+    appSecret: 'report-secret',
+    access: { c2cMode: 'allowlist', c2cAllow: ['allowed-user'] },
+  }
+  const setup = setupContext(config)
+  const { apply } = await import('../index.js')
+  const delayMs = 80
+  await apply(setup.ctx, { timeoutMs: 700, reportDelayMs: delayMs })
+  const emit = (event, ...args) => {
+    for (const item of setup.listeners) if (item.event === event) item.handler(...args)
+  }
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const statusPath = process.env.DSH_QQ_APPROVAL_STATUS_FILE
+  const readStatus = async () => JSON.parse(await readFile(statusPath, 'utf8'))
+  const session = { id: 'desktop-report', header: { origin: 'side' }, snapshotEvents: () => [] }
+  const agent = { id: 'agent-report', session, status: 'idle' }
+  const t0 = Date.now()
+  const event = (type, data, time) => emit('session/event', session, { type, data, time })
+  let disposed = false
+  t.after(async () => {
+    if (!disposed) setup.dispose()
+    if (savedProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = savedProfile
+    await rm(fixture, { recursive: true, force: true })
+  })
+
+  // Initial idle and empty running->idle transitions do not report.
+  emit('agent/status', { agent, status: 'idle' })
+  emit('agent/status', { agent, status: 'running' })
+  emit('agent/status', { agent, status: 'idle' })
+  await wait(delayMs + 60)
+  assert.equal(FakeQQBot.instances.length, 0)
+  assert.equal((await readStatus()).completionReportAttempts, 0)
+
+  // First turn: only user prose names the task; reasoning and tool-call blocks stay private.
+  agent.status = 'running'
+  emit('agent/status', { agent, status: 'running' })
+  event('turn/start', { turn: 1 }, t0)
+  event('user/message', {
+    id: 'human-1',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '  修复配置\n并重新测试  ' }],
+  }, t0 + 100)
+  event('step/start', { turn: 1, step: 1 }, t0 + 1_000)
+  event('assistant/message', {
+    turn: 1,
+    step: 1,
+    message: { role: 'assistant', content: [{ type: 'reasoning', text: '绝不应外发的推理' }, { type: 'text', text: '我先检查一下。' }] },
+  }, t0 + 2_000)
+  event('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'shell', arguments: '{}' }, t0 + 3_000)
+  event('step/start', { turn: 1, step: 2 }, t0 + 40_000)
+  event('assistant/message', {
+    turn: 1,
+    step: 2,
+    message: {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: '不要发送的隐藏思考' },
+        { type: 'text', text: '  **已完成**\n\n- 配置正常\n- 测试通过  ' },
+        { type: 'tool-call', name: 'unused' },
+      ],
+    },
+  }, t0 + 70_000)
+  event('turn/end', { turn: 1, reason: { kind: 'completed' } }, t0 + 72_000)
+  agent.status = 'idle'
+  emit('agent/status', { agent, status: 'idle' })
+  await wait(delayMs + 120)
+  assert.equal(FakeQQBot.instances.length, 1)
+  const bot = FakeQQBot.instances[0]
+  assert.equal(bot.sent.length, 1)
+  assert.deepEqual(bot.sent[0].target, { scope: 'c2c', targetId: 'allowed-user' })
+  assert.equal(bot.sent[0].options, undefined)
+  assert.match(bot.sent[0].content, /✅ \*\*DSH 任务完成\*\*/)
+  assert.match(bot.sent[0].content, /📝 \*\*任务\*\*：修复配置 并重新测试/)
+  assert.match(bot.sent[0].content, /⏱️ 用时 1 分 12 秒 · 2 步 · 1 次工具调用/)
+  assert.match(bot.sent[0].content, /\*\*已完成\*\*\n\n- 配置正常\n- 测试通过$/)
+  assert.doesNotMatch(bot.sent[0].content, /绝不应外发|不要发送|我先检查/)
+  let diagnostics = await readStatus()
+  assert.equal(diagnostics.completionReportHookRegistered, true)
+  assert.equal(diagnostics.completionReportAttempts, 1)
+  assert.equal(diagnostics.completionReportsSent, 1)
+  assert.equal(diagnostics.completionReportsFailed, 0)
+  assert.equal(diagnostics.lastCompletionError, null)
+  assert.equal(typeof diagnostics.lastCompletionReportAt, 'string')
+  // Repeated idle events must not send the report again.
+  emit('agent/status', { agent, status: 'idle' })
+  await wait(delayMs + 60)
+  assert.equal(bot.sent.length, 1)
+
+  // Goal continuation reuses the same activity; synthetic prompts do not replace the human task.
+  agent.status = 'running'
+  emit('agent/status', { agent, status: 'running' })
+  event('turn/start', { turn: 2 }, t0 + 80_000)
+  event('user/message', {
+    id: 'goal-1', role: 'user', source: { kind: 'goal' }, content: [{ type: 'text', text: 'GOAL ROUND CONTINUATION PROMPT' }],
+  }, t0 + 80_100)
+  event('step/start', { turn: 2, step: 1 }, t0 + 81_000)
+  event('assistant/message', {
+    turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '目标轮结束后的最终报告' }] },
+  }, t0 + 84_000)
+  event('turn/end', { turn: 2, reason: { kind: 'completed' } }, t0 + 85_000)
+  agent.status = 'idle'
+  emit('agent/status', { agent, status: 'idle' })
+  await wait(delayMs + 120)
+  assert.equal(bot.sent.length, 2)
+  assert.match(bot.sent[1].content, /目标轮结束后的最终报告/)
+  assert.doesNotMatch(bot.sent[1].content, /GOAL ROUND CONTINUATION|第一轮|我先检查/)
+  assert.match(bot.sent[1].content, /📝 \*\*任务\*\*：修复配置 并重新测试/)
+
+  // A quick automatic continuation (idle then running before the debounce expires) cancels the report.
+  agent.status = 'running'
+  emit('agent/status', { agent, status: 'running' })
+  event('turn/start', { turn: 3 }, t0 + 90_000)
+  event('assistant/message', {
+    turn: 3, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '还没结束的中间答复' }] },
+  }, t0 + 90_500)
+  event('turn/end', { turn: 3, reason: { kind: 'completed' } }, t0 + 91_000)
+  agent.status = 'idle'
+  emit('agent/status', { agent, status: 'idle' })
+  await wait(15)
+  agent.status = 'running'
+  emit('agent/status', { agent, status: 'running' })
+  await wait(delayMs + 80)
+  assert.equal(bot.sent.length, 2)
+  assert.equal((await readStatus()).completionReportAttempts, 2)
+
+  // Aborted, blocked, and error endings are not announced as completed tasks.
+  for (const reason of [{ kind: 'aborted', reason: { kind: 'user' } }, { kind: 'blocked' }, { kind: 'error' }]) {
+    agent.status = 'running'
+    emit('agent/status', { agent, status: 'running' })
+    event('turn/start', { turn: 4 }, t0 + 100_000)
+    event('assistant/message', {
+      turn: 4, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '不应报告的失败轮' }] },
+    }, t0 + 100_500)
+    event('turn/end', { turn: 4, reason }, t0 + 101_000)
+    agent.status = 'idle'
+    emit('agent/status', { agent, status: 'idle' })
+    await wait(delayMs + 40)
+  }
+  assert.equal(bot.sent.length, 2)
+  assert.equal((await readStatus()).completionReportAttempts, 2)
+
+  // Subagent traffic stays on its own parent channel.
+  const childSession = { id: 'child-report', header: { origin: 'subagent' }, snapshotEvents: () => [] }
+  const child = { id: 'child-agent', session: childSession, status: 'running' }
+  emit('agent/status', { agent: child, status: 'running' })
+  emit('session/event', childSession, { type: 'turn/start', data: { turn: 1 }, time: t0 })
+  emit('session/event', childSession, {
+    type: 'assistant/message', time: t0 + 1, data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'subagent only' }] } },
+  })
+  emit('session/event', childSession, { type: 'turn/end', time: t0 + 2, data: { turn: 1, reason: { kind: 'completed' } } })
+  child.status = 'idle'
+  emit('agent/status', { agent: child, status: 'idle' })
+  await wait(delayMs + 60)
+  assert.equal(bot.sent.length, 2)
+
+  // A real transport error is contained and exposed in diagnostics without breaking later work.
+  agent.status = 'running'
+  emit('agent/status', { agent, status: 'running' })
+  event('turn/start', { turn: 5 }, t0 + 110_000)
+  event('step/start', { turn: 5, step: 1 }, t0 + 110_100)
+  event('assistant/message', {
+    turn: 5, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '这一条发送失败' }] },
+  }, t0 + 110_500)
+  event('turn/end', { turn: 5, reason: { kind: 'completed' } }, t0 + 111_000)
+  FakeQQBot.failNextSend = true
+  agent.status = 'idle'
+  emit('agent/status', { agent, status: 'idle' })
+  await wait(delayMs + 120)
+  diagnostics = await readStatus()
+  assert.equal(diagnostics.completionReportAttempts, 3)
+  assert.equal(diagnostics.completionReportsSent, 2)
+  assert.equal(diagnostics.completionReportsFailed, 1)
+  assert.match(diagnostics.lastCompletionError, /simulated send failure/)
+  assert.ok(setup.logs.some((line) => line.includes('发送任务完成报告失败')))
+
+  // Disabled allowlist is a privacy kill switch for reports too.
+  config.access.c2cMode = 'open'
+  agent.status = 'running'
+  emit('agent/status', { agent, status: 'running' })
+  event('turn/start', { turn: 6 }, t0 + 120_000)
+  event('assistant/message', {
+    turn: 6, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '白名单关闭时不应发送' }] },
+  }, t0 + 120_500)
+  event('turn/end', { turn: 6, reason: { kind: 'completed' } }, t0 + 121_000)
+  agent.status = 'idle'
+  emit('agent/status', { agent, status: 'idle' })
+  await wait(delayMs + 120)
+  assert.equal((await readStatus()).completionReportAttempts, 3)
+  config.access.c2cMode = 'allowlist'
+
+  // Unloading clears a queued report before its debounce fires.
+  agent.status = 'running'
+  emit('agent/status', { agent, status: 'running' })
+  event('turn/start', { turn: 7 }, t0 + 130_000)
+  event('assistant/message', {
+    turn: 7, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '卸载后不应发送' }] },
+  }, t0 + 130_500)
+  event('turn/end', { turn: 7, reason: { kind: 'completed' } }, t0 + 131_000)
+  agent.status = 'idle'
+  emit('agent/status', { agent, status: 'idle' })
+  setup.dispose()
+  disposed = true
+  await wait(delayMs + 100)
+  assert.equal((await readStatus()).completionReportAttempts, 3)
 })
