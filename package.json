@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-qq-approval",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Mirror DeepSeek Harness approvals to desktop and QQ, and send task completion reports with the final answer to an allowlisted QQ user.",
   "type": "module",
   "license": "MIT",
@@ -26,7 +26,7 @@
     "human-in-the-loop"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.4.0-rc.1"
   },
   "scripts": {
     "test": "node test/approval.test.mjs",
